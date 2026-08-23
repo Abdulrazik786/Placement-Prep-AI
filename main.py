@@ -30,6 +30,8 @@ from ai_service import (
     generate_roadmap,
     generate_daily_plan,
     match_skills_semantically,
+    generate_suggested_answer,
+    generate_aptitude_question,
 )
 from resume_export import build_docx, build_pdf
 
@@ -265,6 +267,8 @@ class InterviewSessionOut(BaseModel):
 class InterviewQuestionFeedback(BaseModel):
     question: str
     answer: str
+    mistakes: List[str] = []
+    ideal_answer: str = ""
     feedback: str
 
 
@@ -368,6 +372,33 @@ class DailyPlanOut(BaseModel):
 
 class CompleteTasksRequest(BaseModel):
     completed_task_indices: List[int]  # indices into the tasks list that the student marked done
+
+
+class AptitudeQuestionRequest(BaseModel):
+    topic: str = "percentages"
+    difficulty: str = "easy"
+
+
+class AptitudeQuestionOut(BaseModel):
+    id: int
+    topic: str
+    difficulty: str
+    question_text: str
+    options: List[str]
+    # correct_answer and explanation deliberately excluded so students can't see the answer upfront
+
+    class Config:
+        from_attributes = True
+
+
+class AptitudeAnswerRequest(BaseModel):
+    selected_answer: str
+
+
+class AptitudeAnswerResult(BaseModel):
+    is_correct: bool
+    correct_answer: str
+    explanation: str
 
 
 class EligibilityResult(BaseModel):
@@ -953,6 +984,51 @@ def respond_to_interview(
     )
 
 
+class SuggestedAnswerOut(BaseModel):
+    suggested_answer: str
+
+
+@app.get("/interviews/{session_id}/suggested-answer", response_model=SuggestedAnswerOut)
+def get_suggested_answer(
+    session_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    session = (
+        db.query(models.InterviewSession)
+        .filter(models.InterviewSession.id == session_id, models.InterviewSession.user_id == current_user.id)
+        .first()
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+
+    # Find the most recent interviewer question (the one the student is currently facing)
+    last_question = (
+        db.query(models.InterviewMessage)
+        .filter(models.InterviewMessage.session_id == session.id, models.InterviewMessage.sender == "interviewer")
+        .order_by(models.InterviewMessage.id.desc())
+        .first()
+    )
+    if not last_question:
+        raise HTTPException(status_code=400, detail="No question to suggest an answer for yet")
+
+    job = db.query(models.JobPosting).filter(models.JobPosting.id == session.job_posting_id).first() if session.job_posting_id else None
+
+    try:
+        suggestion = generate_suggested_answer(
+            skills=current_user.skills or [],
+            projects=current_user.projects or [],
+            career_interest=current_user.career_interest,
+            job_context=build_job_context(job),
+            question=last_question.content,
+            question_type=last_question.question_type or "hr",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail=f"AI suggestion failed: {str(e)}")
+
+    return SuggestedAnswerOut(suggested_answer=suggestion)
+
+
 @app.post("/interviews/{session_id}/end", response_model=InterviewSessionOut)
 def end_interview(
     session_id: int,
@@ -1522,6 +1598,98 @@ def get_daily_plan_history(
         .filter(models.DailyStudyPlan.user_id == current_user.id)
         .order_by(models.DailyStudyPlan.date.desc())
         .all()
+    )
+
+
+# Fixed set of real placement-exam aptitude categories (TCS NQT, Infosys, Amazon-style tests),
+# grouped so the frontend can show them under clear headings rather than one long flat list.
+APTITUDE_TOPICS = {
+    "Quantitative Aptitude": [
+        "Percentages", "Profit and Loss", "Time and Work", "Time, Speed and Distance",
+        "Ratio and Proportion", "Averages", "Simple and Compound Interest", "Number Series",
+        "Permutations and Combinations", "Probability", "Mensuration", "Clocks and Calendars",
+        "Data Interpretation",
+    ],
+    "Logical Reasoning": [
+        "Logical Reasoning", "Blood Relations", "Coding-Decoding", "Syllogisms",
+        "Seating Arrangement", "Direction Sense", "Puzzles", "Statement and Assumption",
+        "Cubes and Dice", "Figure Series",
+    ],
+    "Verbal Ability": [
+        "Reading Comprehension", "Sentence Correction", "Synonyms and Antonyms", "Para Jumbles",
+        "Fill in the Blanks", "Sentence Completion", "Idioms and Phrases",
+    ],
+}
+
+
+@app.get("/aptitude/topics")
+def get_aptitude_topics():
+    return APTITUDE_TOPICS
+
+
+@app.post("/aptitude/questions/generate", response_model=AptitudeQuestionOut)
+def generate_aptitude_q(
+    request: AptitudeQuestionRequest,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        result = generate_aptitude_question(request.topic, request.difficulty)
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail=f"AI question generation failed: {str(e)}")
+
+    options = result.get("options", [])
+    if len(options) != 4:
+        raise HTTPException(status_code=502, detail="AI did not return exactly 4 options, please try again")
+
+    new_question = models.AptitudeQuestion(
+        topic=request.topic,
+        difficulty=request.difficulty,
+        question_text=result["question_text"],
+        options=options,
+        correct_answer=result["correct_answer"],
+        explanation=result["explanation"],
+    )
+    db.add(new_question)
+    db.commit()
+    db.refresh(new_question)
+    return new_question
+
+
+@app.get("/aptitude/questions", response_model=List[AptitudeQuestionOut])
+def list_aptitude_questions(
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return db.query(models.AptitudeQuestion).order_by(models.AptitudeQuestion.created_at.desc()).all()
+
+
+@app.post("/aptitude/questions/{question_id}/answer", response_model=AptitudeAnswerResult)
+def answer_aptitude_question(
+    question_id: int,
+    answer: AptitudeAnswerRequest,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    question = db.query(models.AptitudeQuestion).filter(models.AptitudeQuestion.id == question_id).first()
+    if not question:
+        raise HTTPException(status_code=404, detail="Question not found")
+
+    is_correct = answer.selected_answer.strip() == question.correct_answer.strip()
+
+    attempt = models.AptitudeAttempt(
+        user_id=current_user.id,
+        question_id=question.id,
+        selected_answer=answer.selected_answer,
+        is_correct=1 if is_correct else 0,
+    )
+    db.add(attempt)
+    db.commit()
+
+    return AptitudeAnswerResult(
+        is_correct=is_correct,
+        correct_answer=question.correct_answer,
+        explanation=question.explanation,
     )
 
 

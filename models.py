@@ -135,7 +135,7 @@ class InterviewEvaluation(Base):
     communication_score = Column(Integer, nullable=False)
     strong_areas = Column(JSON, default=list)
     needs_preparation = Column(JSON, default=list)
-    question_feedback = Column(JSON, default=list)  # list of {question, answer, feedback}
+    question_feedback = Column(JSON, default=list)  # list of {question, answer, mistakes, ideal_answer, feedback}
     summary = Column(String, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -159,6 +159,32 @@ class ResumeAnalysisRecord(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     resume_id = Column(Integer, ForeignKey("resumes.id"), nullable=False)
     ats_score = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User")
+
+
+class AptitudeQuestion(Base):
+    __tablename__ = "aptitude_questions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    topic = Column(String, nullable=False)          # e.g. "percentages", "logical reasoning"
+    difficulty = Column(String, nullable=False)      # "easy", "medium", "hard"
+    question_text = Column(String, nullable=False)
+    options = Column(JSON, default=list)              # exactly 4 options, e.g. ["12", "15", "18", "20"]
+    correct_answer = Column(String, nullable=False)   # kept hidden from list/generate responses
+    explanation = Column(String, nullable=False)      # revealed after the student answers
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class AptitudeAttempt(Base):
+    __tablename__ = "aptitude_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    question_id = Column(Integer, ForeignKey("aptitude_questions.id"), nullable=False)
+    selected_answer = Column(String, nullable=False)
+    is_correct = Column(Integer, nullable=False)  # stored as 0/1
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User")

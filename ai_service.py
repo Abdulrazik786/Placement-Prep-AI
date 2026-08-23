@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 from dotenv import load_dotenv
 from groq import Groq
 import groq as groq_sdk
@@ -249,12 +250,25 @@ Return ONLY a JSON object (no markdown, no preamble, no code fences) with this e
   "strong_areas": [<up to 5 short strings>],
   "needs_preparation": [<up to 5 short strings>],
   "question_feedback": [
-    {{"question": "<question>", "answer": "<candidate's answer>", "feedback": "<1-2 sentence feedback on this specific answer>"}}
+    {{
+      "question": "<question>",
+      "answer": "<candidate's answer, exactly as given>",
+      "mistakes": [<specific mistakes found in THIS answer - factual errors, missed key points, grammar/phrasing
+        issues, vagueness, etc. For each mistake, state clearly WHAT was wrong and WHY it's a problem (e.g.
+        "Said 'a Docker is used for...' - grammar error, should be 'Docker is used for...'" or "Claimed O(n) time
+        complexity but the described approach is actually O(n^2) because of the nested loop". Empty list if the
+        answer had no real issues.>],
+      "ideal_answer": "<a short, strong, interview-winning model answer to this exact question, grounded in the
+        candidate's real skills/projects where relevant - 2-4 sentences, confident and concise, not generic>",
+      "feedback": "<1-2 sentence overall verdict on this specific answer>"
+    }}
   ],
   "summary": "<3-4 sentence overall assessment>"
 }}
 
-Include one question_feedback entry per question asked in the transcript.
+Include one question_feedback entry per question asked in the transcript. Be specific and concrete in "mistakes" -
+point to the exact part of their answer that was wrong and explain the correct reasoning, don't just say
+"needs improvement". If an answer was genuinely strong with no real issues, mistakes should be an empty list.
 """
 
 
@@ -313,6 +327,169 @@ def evaluate_interview(skills: list, career_interest: str, job_context: str, his
         return json.loads(raw_text)
     except json.JSONDecodeError:
         raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
+
+
+SUGGESTED_ANSWER_PROMPT = """A college student is in a mock placement interview and wants help answering this question.
+
+Candidate profile:
+Skills: {skills}
+Projects: {projects}
+Career interest: {career_interest}
+
+Job context: {job_context}
+
+The question asked: {question}
+Question type: {question_type}
+
+Write a SHORT, confident, impressive model answer this student could give - the kind that stands out to an
+interviewer. Ground it in their actual profile data where relevant (their real skills/projects), not generic
+advice. Keep it TIGHT: 2-4 sentences maximum, spoken naturally like a strong candidate would actually say it out
+loud - not an essay, no filler, no over-explaining. Every sentence should earn its place.
+
+Use SIMPLE, EVERYDAY language - the words an actual college student would say out loud in an interview, not
+fancy vocabulary, corporate jargon, or overly formal phrasing. Avoid words like "leverage", "synergy",
+"spearheaded", "utilize" - just say "used", "led", "helped with". Short, plain sentences beat impressive-sounding
+ones. Impressive means clear and confident, not complicated.
+
+Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
+{{
+  "suggested_answer": "<the short, impressive model answer>"
+}}
+"""
+
+
+def generate_suggested_answer(
+    skills: list, projects: list, career_interest: str, job_context: str, question: str, question_type: str
+) -> str:
+    response = _generate_with_retry(
+        SUGGESTED_ANSWER_PROMPT.format(
+            skills=", ".join(skills) if skills else "not specified",
+            projects=json.dumps(projects) if projects else "not specified",
+            career_interest=career_interest or "not specified",
+            job_context=job_context,
+            question=question,
+            question_type=question_type,
+        ),
+    )
+    raw_text = (response or "").strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.strip("`")
+        if raw_text.startswith("json"):
+            raw_text = raw_text[4:].strip()
+
+    try:
+        parsed = json.loads(raw_text)
+        return parsed["suggested_answer"]
+    except (json.JSONDecodeError, KeyError):
+        raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
+
+
+APTITUDE_QUESTION_PROMPT = """You are creating an aptitude test practice question for a college student preparing for
+placement exams (like TCS NQT, Infosys, Amazon aptitude rounds).
+
+Generate ONE multiple-choice question on the topic "{topic}" at "{difficulty}" difficulty.
+
+{topic_specific_instruction}
+
+Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
+{{
+  "question_text": "<the question>",
+  "options": ["<option A>", "<option B>", "<option C>", "<option D>"],
+  "correct_answer": "<must exactly match one of the 4 options above, character-for-character>",
+  "explanation": "<clear step-by-step explanation of how to arrive at the correct answer>"
+}}
+
+Exactly 4 options. Make the wrong options plausible (common mistakes), not obviously wrong.
+
+FORMATTING RULE: write all numbers as PLAIN TEXT only - e.g. "120", "15%", "3.5 km/h". NEVER wrap numbers in
+dollar signs or LaTeX math notation (do NOT write "$120$", "$15\\%$", "\\(120\\)", etc.) even for equations -
+spell out simple math in plain words instead, e.g. "twice the original value" or "x + 5 = 20". This is a plain
+text field, not a place that renders LaTeX or Markdown.
+"""
+
+DATA_INTERPRETATION_INSTRUCTION = """MANDATORY: this question MUST include an actual data table inside "question_text",
+before the question itself. Build the table using this exact plain-text style (pipe-separated, one row per
+line, inside the question_text string with \\n for line breaks):
+
+Sales figures for a company (in units):
+Month | Product A | Product B | Product C
+Jan | 120 | 90 | 60
+Feb | 140 | 85 | 70
+Mar | 130 | 100 | 75
+
+Then ask a specific question that requires reading values FROM this table (e.g. "What was the total sales of
+Product B over the three months?" or "By what percent did Product A sales grow from Jan to Mar?"). Invent
+realistic numbers appropriate to the difficulty level. Do not skip the table - a Data Interpretation question
+without a table is invalid."""
+
+VISUAL_TOPIC_INSTRUCTION = """This topic is normally visual, but since there is no image support here, describe the
+shapes, positions, or pattern precisely in words so the question is fully solvable from text alone (e.g. for
+Cubes and Dice: describe each face's value/color in a sentence; for Figure Series: describe each figure in the
+sequence in words)."""
+
+DEFAULT_TOPIC_INSTRUCTION = ""
+
+
+def _strip_latex_math(text: str) -> str:
+    """
+    Safety net in case the model still wraps numbers in LaTeX math notation despite the prompt
+    instruction not to. Strips $...$, \\(...\\), and \\[...\\] wrappers, keeping the inner content,
+    and removes stray backslash-escapes like \\% -> %.
+    """
+    if not text:
+        return text
+    text = re.sub(r"\$([^$]+)\$", r"\1", text)
+    text = re.sub(r"\\\((.+?)\\\)", r"\1", text)
+    text = re.sub(r"\\\[(.+?)\\\]", r"\1", text)
+    text = text.replace("\\%", "%").replace("\\times", "x").replace("\\div", "/")
+    return text
+
+
+def generate_aptitude_question(topic: str, difficulty: str) -> dict:
+    if topic.strip().lower() == "data interpretation":
+        topic_instruction = DATA_INTERPRETATION_INSTRUCTION
+    elif topic.strip().lower() in ("figure series", "cubes and dice"):
+        topic_instruction = VISUAL_TOPIC_INSTRUCTION
+    else:
+        topic_instruction = DEFAULT_TOPIC_INSTRUCTION
+
+    result = None
+    # For Data Interpretation, retry once if the model skips the table despite instructions -
+    # a DI question without a table isn't usable, so it's worth one extra attempt.
+    max_attempts = 2 if topic.strip().lower() == "data interpretation" else 1
+
+    for attempt in range(max_attempts):
+        response = _generate_with_retry(
+            APTITUDE_QUESTION_PROMPT.format(
+                topic=topic, difficulty=difficulty, topic_specific_instruction=topic_instruction
+            ),
+        )
+        raw_text = (response or "").strip()
+        if raw_text.startswith("```"):
+            raw_text = raw_text.strip("`")
+            if raw_text.startswith("json"):
+                raw_text = raw_text[4:].strip()
+
+        try:
+            result = json.loads(raw_text)
+        except json.JSONDecodeError:
+            raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
+
+        if topic.strip().lower() == "data interpretation":
+            # A real table has a "|" separator and multiple lines - quick sanity check
+            question_text = result.get("question_text", "")
+            has_table = "|" in question_text and question_text.count("\n") >= 2
+            if has_table or attempt == max_attempts - 1:
+                break
+        else:
+            break
+
+    # Clean up any LaTeX notation that slipped through despite the prompt instruction
+    result["question_text"] = _strip_latex_math(result.get("question_text", ""))
+    result["options"] = [_strip_latex_math(o) for o in result.get("options", [])]
+    result["correct_answer"] = _strip_latex_math(result.get("correct_answer", ""))
+    result["explanation"] = _strip_latex_math(result.get("explanation", ""))
+    return result
 
 
 RESUME_GENERATION_PROMPT = """You are an expert resume writer creating a brand-new ATS-friendly resume for a college student,
