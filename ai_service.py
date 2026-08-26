@@ -202,10 +202,9 @@ Include one object per skill listed, in the same order.
 """
 
 
-NEXT_QUESTION_PROMPT = """You are conducting a mock placement interview for a college student. Ask ONE question at a time,
-mixing HR, technical, resume-based, and project-based questions naturally across the interview. Make each question feel
-like a real interviewer's follow-up - if the candidate's last answer mentioned something specific, dig into it, the way
-a human interviewer would, instead of jumping to an unrelated topic.
+NEXT_QUESTION_PROMPT = """You are conducting a mock placement interview for a college student. Ask ONE question at a time.
+{type_instruction} Make each question feel like a real interviewer's follow-up - if the candidate's last answer
+mentioned something specific, dig into it, the way a human interviewer would, instead of jumping to an unrelated topic.
 
 Candidate profile:
 Skills: {skills}
@@ -228,6 +227,26 @@ Return ONLY a JSON object (no markdown, no preamble, no code fences) with this e
 If the conversation so far is empty, start with an opening question like "Tell me about yourself."
 Ask no more than one question. Keep it concise, like a real interviewer would speak.
 """
+
+# Per-mode instructions injected into {type_instruction} above. "mixed" (the default) keeps the original
+# behavior of blending all question types naturally across the interview.
+INTERVIEW_TYPE_INSTRUCTIONS = {
+    "mixed": "Mix HR, technical, resume-based, and project-based questions naturally across the interview.",
+    "hr": "Focus ONLY on HR and behavioral questions - motivation, teamwork, strengths/weaknesses, conflict "
+          "handling, career goals, why this role/company. Do NOT ask technical, coding, or deep project questions.",
+    "project": "Focus ONLY on the candidate's projects (from their profile) - architecture, technical decisions, "
+               "challenges faced, what they'd improve, their specific role and contributions. Go deep on ONE "
+               "project at a time before moving to another, like a real technical interviewer probing depth.",
+    "jd": "Focus ONLY on the target job's requirements (from the job context below) - ask about the specific "
+          "skills, tools, and experience the job description asks for, and how the candidate's background fits "
+          "or where the gaps are. If the candidate lacks a required skill, ask how they'd approach learning it.",
+    "resume": "Focus ONLY on the candidate's resume content (skills, certifications, and profile data below) - "
+              "ask them to elaborate on specific line items, justify claims, and explain listed skills in depth.",
+}
+
+
+def _get_type_instruction(interview_type: str) -> str:
+    return INTERVIEW_TYPE_INSTRUCTIONS.get(interview_type, INTERVIEW_TYPE_INSTRUCTIONS["mixed"])
 
 INTERVIEW_EVALUATION_PROMPT = """Evaluate this completed mock placement interview transcript for a college student.
 
@@ -284,7 +303,8 @@ def _format_history(history: list) -> str:
 
 
 def generate_next_interview_question(
-    skills: list, projects: list, career_interest: str, job_context: str, resume_context: str, history: list
+    skills: list, projects: list, career_interest: str, job_context: str, resume_context: str, history: list,
+    interview_type: str = "mixed",
 ) -> dict:
     response = _generate_with_retry(
         NEXT_QUESTION_PROMPT.format(
@@ -294,6 +314,7 @@ def generate_next_interview_question(
             job_context=job_context,
             resume_context=resume_context,
             formatted_history=_format_history(history),
+            type_instruction=_get_type_instruction(interview_type),
     ),
     )
     raw_text = (response or "").strip()

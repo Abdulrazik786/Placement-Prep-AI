@@ -99,6 +99,7 @@ class InternshipItem(BaseModel):
 
 class ProfileUpdate(BaseModel):
     # All optional - student can update just one part of their profile at a time
+    name: Optional[str] = None
     skills: Optional[List[str]] = None
     projects: Optional[List[ProjectItem]] = None
     certifications: Optional[List[CertificationItem]] = None
@@ -230,6 +231,7 @@ class SkillGapOut(BaseModel):
 class InterviewStartRequest(BaseModel):
     job_id: Optional[int] = None
     resume_id: Optional[int] = None
+    interview_type: str = "mixed"  # "mixed", "hr", "project", "jd", "resume"
 
 
 class InterviewQuestionOut(BaseModel):
@@ -237,6 +239,7 @@ class InterviewQuestionOut(BaseModel):
     question_text: str
     question_type: str
     status: str
+    interview_type: str = "mixed"
 
 
 class InterviewAnswerRequest(BaseModel):
@@ -549,6 +552,8 @@ def update_my_profile(
 ):
     # Only overwrite fields that were actually provided - lets the student update
     # e.g. just skills, without wiping out their existing projects
+    if profile.name is not None:
+        current_user.name = profile.name
     if profile.skills is not None:
         current_user.skills = profile.skills
     if profile.projects is not None:
@@ -854,11 +859,17 @@ def start_interview(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    valid_types = {"mixed", "hr", "project", "jd", "resume"}
+    interview_type = request.interview_type if request.interview_type in valid_types else "mixed"
+
     job = None
     if request.job_id is not None:
         job = db.query(models.JobPosting).filter(models.JobPosting.id == request.job_id).first()
         if not job:
             raise HTTPException(status_code=404, detail="Job posting not found")
+
+    if interview_type == "jd" and not job:
+        raise HTTPException(status_code=400, detail="A job must be selected for a JD-based interview")
 
     resume = None
     if request.resume_id is not None:
@@ -874,6 +885,7 @@ def start_interview(
         user_id=current_user.id,
         job_posting_id=job.id if job else None,
         resume_id=resume.id if resume else None,
+        interview_type=interview_type,
     )
     db.add(session)
     db.commit()
@@ -887,6 +899,7 @@ def start_interview(
             job_context=build_job_context(job),
             resume_context=build_resume_context(resume),
             history=[],
+            interview_type=interview_type,
         )
     except ValueError as e:
         raise HTTPException(status_code=502, detail=f"AI question generation failed: {str(e)}")
@@ -905,6 +918,7 @@ def start_interview(
         question_text=result["question_text"],
         question_type=result.get("question_type", "hr"),
         status=session.status,
+        interview_type=interview_type,
     )
 
 
@@ -942,6 +956,7 @@ def respond_to_interview(
             question_text="Interview ended. You can now request your evaluation.",
             question_type="hr",
             status="completed",
+            interview_type=session.interview_type,
         )
 
     job = db.query(models.JobPosting).filter(models.JobPosting.id == session.job_posting_id).first() if session.job_posting_id else None
@@ -963,6 +978,7 @@ def respond_to_interview(
             job_context=build_job_context(job),
             resume_context=build_resume_context(resume),
             history=history,
+            interview_type=session.interview_type,
         )
     except ValueError as e:
         raise HTTPException(status_code=502, detail=f"AI question generation failed: {str(e)}")
@@ -981,6 +997,7 @@ def respond_to_interview(
         question_text=result["question_text"],
         question_type=result.get("question_type", "hr"),
         status=session.status,
+        interview_type=session.interview_type,
     )
 
 

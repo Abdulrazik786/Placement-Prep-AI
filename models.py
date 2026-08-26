@@ -102,6 +102,7 @@ class InterviewSession(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     job_posting_id = Column(Integer, ForeignKey("job_postings.id"), nullable=True)  # optional target job
     resume_id = Column(Integer, ForeignKey("resumes.id"), nullable=True)              # optional resume used for context
+    interview_type = Column(String, default="mixed")  # "mixed", "hr", "project", "jd", "resume"
     status = Column(String, default="in_progress")  # "in_progress" or "completed"
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
