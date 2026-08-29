@@ -32,6 +32,7 @@ from ai_service import (
     match_skills_semantically,
     generate_suggested_answer,
     generate_aptitude_question,
+    improve_resume_for_ats,
 )
 from resume_export import build_docx, build_pdf
 
@@ -104,6 +105,7 @@ class ProfileUpdate(BaseModel):
     projects: Optional[List[ProjectItem]] = None
     certifications: Optional[List[CertificationItem]] = None
     internships: Optional[List[InternshipItem]] = None
+    achievements: Optional[List[str]] = None
     career_interest: Optional[str] = None
     phone: Optional[str] = None
     linkedin_url: Optional[str] = None
@@ -124,6 +126,7 @@ class UserOut(BaseModel):
     projects: List[dict]
     certifications: List[dict]
     internships: List[dict]
+    achievements: List[str]
     career_interest: Optional[str]
     phone: Optional[str]
     linkedin_url: Optional[str]
@@ -174,6 +177,22 @@ class ResumeAnalysisOut(BaseModel):
     keyword_suggestions: List[str]
     formatting_issues: List[str]
     summary: str
+
+
+class ImprovedResumeOut(BaseModel):
+    id: int
+    resume_text: str
+    changes_summary: List[str]
+    ats_score_before: int
+    ats_score_after: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ResumeTextUpdate(BaseModel):
+    resume_text: str
 
 
 class JobPostingCreate(BaseModel):
@@ -562,6 +581,8 @@ def update_my_profile(
         current_user.certifications = [c.dict() for c in profile.certifications]
     if profile.internships is not None:
         current_user.internships = [i.dict() for i in profile.internships]
+    if profile.achievements is not None:
+        current_user.achievements = profile.achievements
     if profile.career_interest is not None:
         current_user.career_interest = profile.career_interest
     if profile.phone is not None:
@@ -680,6 +701,141 @@ def analyze_my_resume(
     db.commit()
 
     return result
+
+
+@app.post("/resumes/{resume_id}/improve", response_model=ImprovedResumeOut)
+def improve_my_resume_for_ats(
+    resume_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    resume = (
+        db.query(models.Resume)
+        .filter(models.Resume.id == resume_id, models.Resume.user_id == current_user.id)
+        .first()
+    )
+    if not resume:
+        raise HTTPException(status_code=404, detail="Resume not found")
+    if not resume.extracted_text:
+        raise HTTPException(status_code=400, detail="No text could be extracted from this resume")
+
+    # Step 1: analyze the current resume to know exactly what needs fixing
+    try:
+        analysis = analyze_resume(resume.extracted_text)
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail=f"AI analysis failed: {str(e)}")
+
+    ats_score_before = analysis["ats_score"]
+
+    # If it's already a perfect/near-perfect score with nothing flagged, no need to rewrite
+    nothing_to_fix = (
+        not analysis.get("weaknesses")
+        and not analysis.get("missing_sections")
+        and not analysis.get("formatting_issues")
+    )
+    if nothing_to_fix:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No issues found to fix - this resume already scored {ats_score_before}/100 with no flagged problems.",
+        )
+
+    # Steps 2-3: rewrite to fix the flagged issues, then re-analyze to confirm they're actually gone.
+    # If formatting issues remain after a pass, feed those specific remaining issues back in and try
+    # again - up to 3 total attempts - rather than accepting a fix that didn't fully work.
+    current_text = resume.extracted_text
+    current_analysis = analysis
+    improved_text = None
+    changes_summary = []
+    max_attempts = 3
+
+    for attempt in range(max_attempts):
+        try:
+            improvement = improve_resume_for_ats(current_text, current_analysis)
+        except ValueError as e:
+            if improved_text is None:
+                raise HTTPException(status_code=502, detail=f"AI improvement failed: {str(e)}")
+            break  # keep the best version we already have rather than losing all progress
+
+        improved_text = improvement["improved_resume_text"]
+        changes_summary = changes_summary + improvement.get("changes_summary", [])
+
+        try:
+            current_analysis = analyze_resume(improved_text)
+        except ValueError:
+            break  # can't verify further, stop with what we have
+
+        current_text = improved_text
+        remaining_formatting_issues = current_analysis.get("formatting_issues", [])
+        if not remaining_formatting_issues:
+            break  # fully resolved - no need for further attempts
+
+    ats_score_after = current_analysis.get("ats_score", ats_score_before)
+
+    new_improved = models.ImprovedResume(
+        user_id=current_user.id,
+        original_resume_id=resume.id,
+        resume_text=improved_text,
+        changes_summary=changes_summary,
+        ats_score_before=ats_score_before,
+        ats_score_after=ats_score_after,
+    )
+    db.add(new_improved)
+    db.commit()
+    db.refresh(new_improved)
+    return new_improved
+
+
+@app.get("/resumes/improved", response_model=List[ImprovedResumeOut])
+def list_my_improved_resumes(
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return (
+        db.query(models.ImprovedResume)
+        .filter(models.ImprovedResume.user_id == current_user.id)
+        .order_by(models.ImprovedResume.created_at.desc())
+        .all()
+    )
+
+
+@app.put("/resumes/improved/{improved_id}", response_model=ImprovedResumeOut)
+def update_improved_resume(
+    improved_id: int,
+    update: ResumeTextUpdate,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    improved = (
+        db.query(models.ImprovedResume)
+        .filter(models.ImprovedResume.id == improved_id, models.ImprovedResume.user_id == current_user.id)
+        .first()
+    )
+    if not improved:
+        raise HTTPException(status_code=404, detail="Improved resume not found")
+
+    improved.resume_text = update.resume_text
+    db.commit()
+    db.refresh(improved)
+    return improved
+
+
+@app.get("/resumes/improved/{improved_id}/export")
+def export_improved_resume(
+    improved_id: int,
+    format: str = "pdf",
+    template: str = "modern",
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    improved = (
+        db.query(models.ImprovedResume)
+        .filter(models.ImprovedResume.id == improved_id, models.ImprovedResume.user_id == current_user.id)
+        .first()
+    )
+    if not improved:
+        raise HTTPException(status_code=404, detail="Improved resume not found")
+
+    return _export_resume_text(improved.resume_text, format, f"improved_resume_{improved.id}", template)
 
 
 @app.post("/jobs", response_model=JobPostingOut)
@@ -1190,6 +1346,7 @@ def generate_new_resume(
         "projects": current_user.projects or [],
         "certifications": current_user.certifications or [],
         "internships": current_user.internships or [],
+        "achievements": current_user.achievements or [],
         "career_interest": current_user.career_interest,
     }
 
@@ -1213,10 +1370,6 @@ def generate_new_resume(
     db.commit()
     db.refresh(new_resume)
     return new_resume
-
-
-class ResumeTextUpdate(BaseModel):
-    resume_text: str
 
 
 @app.get("/resumes/generated", response_model=List[GeneratedResumeOut])
@@ -1279,14 +1432,14 @@ def update_tailored_resume(
     )
 
 
-def _export_resume_text(resume_text: str, export_format: str, filename_base: str) -> StreamingResponse:
+def _export_resume_text(resume_text: str, export_format: str, filename_base: str, template: str = "modern") -> StreamingResponse:
     export_format = export_format.lower()
     if export_format == "pdf":
-        buffer = build_pdf(resume_text)
+        buffer = build_pdf(resume_text, template=template)
         media_type = "application/pdf"
         filename = f"{filename_base}.pdf"
     elif export_format == "docx":
-        buffer = build_docx(resume_text)
+        buffer = build_docx(resume_text, template=template)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         filename = f"{filename_base}.docx"
     else:
@@ -1299,10 +1452,17 @@ def _export_resume_text(resume_text: str, export_format: str, filename_base: str
     )
 
 
+@app.get("/resumes/templates")
+def get_resume_templates():
+    from resume_export import TEMPLATES
+    return {key: {"label": t["label"], "description": t["description"]} for key, t in TEMPLATES.items()}
+
+
 @app.get("/resumes/generated/{resume_id}/export")
 def export_generated_resume(
     resume_id: int,
     format: str = "pdf",
+    template: str = "modern",
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1314,13 +1474,14 @@ def export_generated_resume(
     if not resume:
         raise HTTPException(status_code=404, detail="Generated resume not found")
 
-    return _export_resume_text(resume.resume_text, format, f"resume_{resume.id}")
+    return _export_resume_text(resume.resume_text, format, f"resume_{resume.id}", template)
 
 
 @app.get("/tailored-resumes/{tailored_id}/export")
 def export_tailored_resume(
     tailored_id: int,
     format: str = "pdf",
+    template: str = "modern",
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1332,7 +1493,7 @@ def export_tailored_resume(
     if not resume:
         raise HTTPException(status_code=404, detail="Tailored resume not found")
 
-    return _export_resume_text(resume.tailored_text, format, f"tailored_resume_{resume.id}")
+    return _export_resume_text(resume.tailored_text, format, f"tailored_resume_{resume.id}", template)
 
 
 @app.get("/dashboard", response_model=DashboardOut)

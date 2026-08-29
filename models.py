@@ -35,6 +35,7 @@ class User(Base):
     projects = Column(JSON, default=list)          # e.g. [{"title": ..., "description": ..., "tech_stack": [...]}]
     certifications = Column(JSON, default=list)    # e.g. [{"name": ..., "issuer": ..., "year": ...}]
     internships = Column(JSON, default=list)        # e.g. [{"role": ..., "company": ..., "duration": ..., "description": ...}]
+    achievements = Column(JSON, default=list)         # e.g. ["Won 1st place at XYZ Hackathon 2025", "Ranked top 5% in..."]
     career_interest = Column(String, nullable=True)  # e.g. "Machine Learning Engineer"
     phone = Column(String, nullable=True)
     linkedin_url = Column(String, nullable=True)
@@ -148,6 +149,21 @@ class GeneratedResume(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     job_posting_id = Column(Integer, ForeignKey("job_postings.id"), nullable=True)  # optional target job
     resume_text = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User")
+
+
+class ImprovedResume(Base):
+    __tablename__ = "improved_resumes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    original_resume_id = Column(Integer, ForeignKey("resumes.id"), nullable=False)
+    resume_text = Column(String, nullable=False)
+    changes_summary = Column(JSON, default=list)
+    ats_score_before = Column(Integer, nullable=False)
+    ats_score_after = Column(Integer, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User")

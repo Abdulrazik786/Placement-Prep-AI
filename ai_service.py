@@ -529,19 +529,34 @@ Write a complete, well-structured resume in plain text following this EXACT stru
    include phone, email, LinkedIn URL, and GitHub URL, but ONLY the ones actually present in the profile data.
    Skip any that are missing - do not write placeholders like "[Add phone]" or "N/A".
 2. SUMMARY: 2-3 sentences.
-3. SKILLS: comma-separated list.
-4. PROJECTS: each with a title line and 1-3 bullet points starting with strong action verbs.
-5. INTERNSHIPS (only if present in profile): each with role/company/duration line and bullet points.
-6. CERTIFICATIONS (only if present in profile): name, issuer, year.
-7. EDUCATION: this section is MANDATORY and must ALWAYS be included, even if some fields are missing - every
+3. SKILLS: group into logical categories based on what the skills actually are, each on its own line as
+   "Category: skill, skill, skill" - for example "Languages: Python, SQL", "AI/ML: Machine Learning, NLP,
+   Prompt Engineering", "Libraries & Frameworks: FastAPI, Pandas, Scikit-learn", "Databases: SQLite, MySQL",
+   "Tools: Git, VS Code". Infer sensible category names yourself based on the actual skills listed in the
+   profile - don't force categories that don't fit. Only include categories that have at least one skill.
+4. PROJECTS: each project gets a title line, then a "Technologies: <tech stack, comma-separated>" line using
+   the project's tech_stack data, then 1-3 bullet points starting with strong action verbs describing what was
+   built and its impact. Always include the Technologies line when tech_stack data exists for that project.
+5. EXPERIENCE (only if internships are present in profile - use "EXPERIENCE" as the section header even though
+   the underlying data is called "internships"): each with role/company/duration line and 1-3 bullet points
+   starting with strong action verbs, describing responsibilities and impact.
+6. ACHIEVEMENTS (only if present in profile): one bullet per achievement, exactly as listed - these are things
+   like hackathon wins, competition rankings, scholarships, notable recognitions. Do not merge into other
+   sections; give them their own clearly-labeled section since achievements are what make a candidate stand out.
+7. CERTIFICATIONS (only if present in profile): name, issuer, year.
+8. EDUCATION: this section is MANDATORY and must ALWAYS be included, even if some fields are missing - every
    student has at least a branch/degree in progress. Build it from the "branch", "graduation_year", and "cgpa"
    profile fields, e.g. "Bachelor of Technology in <expand the branch, e.g. Artificial Intelligence & Machine
    Learning (AIML)>" followed by "Expected Graduation Year: <year>" and "CGPA: <cgpa>" on separate lines, or
    whichever of those three fields are actually present in the profile.
 
 Quantify achievements only where the profile data already implies a number or measurable outcome - don't
-fabricate metrics. For INTERNSHIPS and CERTIFICATIONS only (not Education, which is always included): omit the
-section entirely if the student has no data for it, rather than writing "N/A" or "No internships".
+fabricate metrics. For EXPERIENCE, ACHIEVEMENTS, and CERTIFICATIONS only (not Education, which is always
+included): omit the section entirely if the student has no data for it, rather than writing "N/A" or "None".
+
+Use ONLY plain ASCII punctuation: a regular hyphen "-" for all dashes and ranges (never a special Unicode
+en-dash, em-dash, or non-breaking hyphen), straight quotes ' and " (never curly/smart quotes), and a plain "..."
+for ellipsis. This text must render correctly in basic PDF fonts that don't support extended Unicode.
 
 Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
 {{
@@ -766,6 +781,78 @@ def analyze_resume(resume_text: str) -> dict:
     raw_text = (response or "").strip()
 
     # Model is instructed to return only JSON, but strip code fences just in case
+    if raw_text.startswith("```"):
+        raw_text = raw_text.strip("`")
+        if raw_text.startswith("json"):
+            raw_text = raw_text[4:].strip()
+
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
+
+
+IMPROVE_FOR_ATS_PROMPT = """You are an expert resume writer fixing a resume's ATS (Applicant Tracking System)
+compatibility issues, based on an analysis that was just run on it.
+
+Original resume text:
+---
+{resume_text}
+---
+
+ATS analysis findings to fix:
+Weaknesses: {weaknesses}
+Missing sections: {missing_sections}
+Keyword suggestions: {keyword_suggestions}
+Formatting issues: {formatting_issues}
+
+Rewrite the resume to fix these specific issues:
+- Fix each formatting issue (e.g. reformat inconsistent bullets, remove elements that don't parse well in ATS
+  systems, fix awkward spacing/structure).
+- Add any genuinely missing standard sections (Summary, Skills, Projects, Education, etc.) using ONLY information
+  already present elsewhere in the resume - do not invent new experience, skills, or projects.
+- NEVER add a section header that has no real content to put under it. Do NOT write "None reported", "N/A",
+  "Not applicable", or any placeholder text under a heading. If a section like Leadership, Awards, or
+  Extracurricular Activities has no genuine supporting data anywhere in the original resume, do NOT add that
+  section at all - leaving it out entirely is correct; adding it empty is not.
+- Naturally work in the suggested keywords ONLY where they truthfully describe something already in the resume
+  (e.g. if "REST APIs" is suggested and the resume already describes building an API, use that exact term) - do
+  NOT claim skills or technologies not evidenced anywhere in the original resume.
+- Address the noted weaknesses by rephrasing for stronger, more specific, more quantifiable language where the
+  underlying facts already support it.
+- Keep the output as clean, single-column, plain-text ATS-friendly format: no tables, no columns, no graphics,
+  no special characters beyond standard bullets and dashes.
+- Use ONLY plain ASCII punctuation: a regular hyphen "-" for all dashes and ranges (never a special Unicode
+  en-dash, em-dash, or non-breaking hyphen), straight quotes ' and " (never curly/smart quotes), and a plain "..."
+  for ellipsis. This text must render correctly in basic PDF fonts that don't support extended Unicode.
+- If there's a Skills section, group it into logical categories on separate lines (e.g. "Languages: Python,
+  SQL", "Frameworks: FastAPI, Flask", "Databases: SQLite, MySQL") rather than one long comma-separated list -
+  infer sensible categories from the actual skills present, only using categories that have at least one skill.
+- If any project already has a "Technologies:" line, keep it; if a project is missing one but its description
+  clearly names specific technologies, add a "Technologies:" line listing them.
+
+Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
+{{
+  "improved_resume_text": "<the full rewritten resume as plain text with section headers>",
+  "changes_summary": [<up to 6 short strings describing what was fixed and why, e.g. 'Added missing Skills section using technologies mentioned in project descriptions'>]
+}}
+"""
+
+
+def improve_resume_for_ats(resume_text: str, analysis: dict) -> dict:
+    if not resume_text or not resume_text.strip():
+        raise ValueError("Resume text is empty, cannot improve")
+
+    response = _generate_with_retry(
+        IMPROVE_FOR_ATS_PROMPT.format(
+            resume_text=resume_text[:8000],
+            weaknesses=json.dumps(analysis.get("weaknesses", [])),
+            missing_sections=json.dumps(analysis.get("missing_sections", [])),
+            keyword_suggestions=json.dumps(analysis.get("keyword_suggestions", [])),
+            formatting_issues=json.dumps(analysis.get("formatting_issues", [])),
+        ),
+    )
+    raw_text = (response or "").strip()
     if raw_text.startswith("```"):
         raw_text = raw_text.strip("`")
         if raw_text.startswith("json"):
