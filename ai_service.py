@@ -5,15 +5,31 @@ import re
 from dotenv import load_dotenv
 from groq import Groq
 import groq as groq_sdk
+from google import genai
+from google.genai import errors as genai_errors
+import httpx
 
-load_dotenv()  # reads .env and loads GROQ_API_KEY into the environment
+load_dotenv()  # reads .env and loads GROQ_API_KEY / GEMINI_API_KEY into the environment
 
+# --- Groq: default provider for most features (fast, generous free tier) ---
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 # Groq deprecated their old Llama chat models - openai/gpt-oss-120b is their current
 # recommended general-purpose model as of writing. Check console.groq.com/docs/models
 # if this ever needs updating.
 MODEL_NAME = "openai/gpt-oss-120b"
+
+# --- Gemini: used only for specific features that benefit from a stronger model
+# (mock interview questions, interview evaluation, skill-gap analysis) ---
+gemini_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+GEMINI_MODEL_NAME = "gemini-flash-latest"  # auto-updating alias to Google's current recommended Flash model
+
+GEMINI_RETRYABLE_NETWORK_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+)
 
 
 def _generate_with_retry(contents: str, max_retries: int = 3, initial_delay: float = 5.0) -> str:
@@ -56,6 +72,47 @@ def _generate_with_retry(contents: str, max_retries: int = 3, initial_delay: flo
             raise ValueError(f"AI service temporarily unavailable after {max_retries} retries: {last_error}")
 
     raise ValueError(f"AI service unavailable after {max_retries} retries: {last_error}")
+
+
+def _generate_with_retry_gemini(contents: str, max_retries: int = 3, initial_delay: float = 5.0) -> str:
+    """
+    Same retry/backoff behavior as _generate_with_retry, but calls Gemini instead of Groq.
+    Used only for the handful of features where the stronger model is worth the (stricter)
+    free-tier rate limit: mock interview questions, interview evaluation, skill-gap analysis.
+    """
+    delay = initial_delay
+    last_error = None
+
+    for attempt in range(max_retries):
+        try:
+            response = gemini_client.models.generate_content(model=GEMINI_MODEL_NAME, contents=contents)
+            return response.text or ""
+        except genai_errors.ClientError as e:
+            is_rate_limit = getattr(e, "status_code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
+            last_error = e
+            if is_rate_limit and attempt < max_retries - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise ValueError(f"Gemini rate limit exceeded after {max_retries} retries: {last_error}")
+        except genai_errors.ServerError as e:
+            last_error = e
+            if attempt < max_retries - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise ValueError(f"Gemini temporarily unavailable after {max_retries} retries: {last_error}")
+        except GEMINI_RETRYABLE_NETWORK_ERRORS as e:
+            last_error = e
+            if attempt < max_retries - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise ValueError(f"Gemini network error after {max_retries} retries: {last_error}")
+
+    raise ValueError(f"Gemini unavailable after {max_retries} retries: {last_error}")
+
+
 
 
 ATS_ANALYSIS_PROMPT = """You are an ATS (Applicant Tracking System) resume reviewer for college placement preparation.
@@ -166,7 +223,8 @@ def match_skills_semantically(student_skills: list, required_skills: list) -> di
     if not student_skills:
         return {"matching_skills": [], "missing_skills": list(required_skills)}
 
-    response = _generate_with_retry(
+    # Uses Gemini instead of Groq for more reliable semantic skill matching (skill-gap analysis)
+    response = _generate_with_retry_gemini(
         SKILL_MATCH_PROMPT.format(
             student_skills=", ".join(student_skills),
             required_skills=", ".join(required_skills),
@@ -306,6 +364,8 @@ def generate_next_interview_question(
     skills: list, projects: list, career_interest: str, job_context: str, resume_context: str, history: list,
     interview_type: str = "mixed",
 ) -> dict:
+    # Uses Groq: this gets called once per question (many times per interview), which was hitting
+    # Gemini's stricter free-tier rate limit. Evaluation (called once per interview) stays on Gemini.
     response = _generate_with_retry(
         NEXT_QUESTION_PROMPT.format(
             skills=", ".join(skills) if skills else "not specified",
@@ -330,7 +390,8 @@ def generate_next_interview_question(
 
 
 def evaluate_interview(skills: list, career_interest: str, job_context: str, history: list) -> dict:
-    response = _generate_with_retry(
+    # Uses Gemini instead of Groq for stronger reasoning on scoring and mistake analysis
+    response = _generate_with_retry_gemini(
         INTERVIEW_EVALUATION_PROMPT.format(
             skills=", ".join(skills) if skills else "not specified",
             career_interest=career_interest or "not specified",
@@ -350,7 +411,8 @@ def evaluate_interview(skills: list, career_interest: str, job_context: str, his
         raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
 
 
-SUGGESTED_ANSWER_PROMPT = """A college student is in a mock placement interview and wants help answering this question.
+SUGGESTED_ANSWER_PROMPT = """A college student is in a mock placement interview and wants a hint before answering this
+question themselves - NOT a full answer to read out, just guidance on what to cover.
 
 Candidate profile:
 Skills: {skills}
@@ -362,26 +424,36 @@ Job context: {job_context}
 The question asked: {question}
 Question type: {question_type}
 
-Write a SHORT, confident, impressive model answer this student could give - the kind that stands out to an
-interviewer. Ground it in their actual profile data where relevant (their real skills/projects), not generic
-advice. Keep it TIGHT: 2-4 sentences maximum, spoken naturally like a strong candidate would actually say it out
-loud - not an essay, no filler, no over-explaining. Every sentence should earn its place.
+CRITICAL: First figure out what this SPECIFIC question is actually asking for, then give key points that match
+it - do not default to talking about projects or technical skills unless the question genuinely calls for that.
 
-Use SIMPLE, EVERYDAY language - the words an actual college student would say out loud in an interview, not
-fancy vocabulary, corporate jargon, or overly formal phrasing. Avoid words like "leverage", "synergy",
-"spearheaded", "utilize" - just say "used", "led", "helped with". Short, plain sentences beat impressive-sounding
-ones. Impressive means clear and confident, not complicated.
+Examples of matching points to the actual question:
+- "Tell me about yourself" / similar opener -> points should be: name, educational background/branch, a brief
+  mention of career interest/goal, maybe one standout skill area - a well-rounded self-introduction, NOT a
+  project deep-dive.
+- "Why do you want this role/company?" -> points about motivation, alignment between their interests and the
+  role, what draws them to it - not a skills list.
+- "Walk me through project X" / technical deep-dive questions -> THEN it's appropriate to cover architecture,
+  technical decisions, challenges, their specific contribution.
+- Behavioral questions ("tell me about a time you...") -> points should follow a situation/action/result shape
+  relevant to what's actually in their profile.
+
+Give 3-5 short key points the student should touch on, matched to the question type above, grounded in their
+actual profile data where relevant. Each point should be a brief phrase (3-8 words) - a reminder of WHAT to
+mention, not a script. The student forms their own answer in their own words.
+
+Use SIMPLE, EVERYDAY language - no fancy vocabulary or corporate jargon like "leverage" or "spearheaded".
 
 Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
 {{
-  "suggested_answer": "<the short, impressive model answer>"
+  "key_points": [<3-5 short phrases, each a thing to mention>]
 }}
 """
 
 
 def generate_suggested_answer(
     skills: list, projects: list, career_interest: str, job_context: str, question: str, question_type: str
-) -> str:
+) -> list:
     response = _generate_with_retry(
         SUGGESTED_ANSWER_PROMPT.format(
             skills=", ".join(skills) if skills else "not specified",
@@ -400,9 +472,44 @@ def generate_suggested_answer(
 
     try:
         parsed = json.loads(raw_text)
-        return parsed["suggested_answer"]
+        return parsed["key_points"]
     except (json.JSONDecodeError, KeyError):
         raise ValueError(f"AI response was not valid JSON: {raw_text[:200]}")
+
+
+GRAMMAR_CHECK_PROMPT = """Check this interview answer for grammar mistakes or awkward/unclear phrasing (fluency
+issues). This is spoken interview language, so minor casualness is fine - only flag genuine errors or phrasing
+that would sound unclear or incorrect to a listener.
+
+Answer to check: {answer}
+
+Return ONLY a JSON object (no markdown, no preamble, no code fences) with this exact shape:
+{{
+  "has_issues": <true or false>,
+  "corrected_text": "<the answer rewritten with grammar/fluency fixed, preserving the original meaning and content - same as input if has_issues is false>",
+  "note": "<if has_issues is true, a brief 1-sentence note on what was fixed, e.g. 'Fixed subject-verb agreement and a run-on sentence.' Empty string if has_issues is false>"
+}}
+"""
+
+
+def check_answer_grammar(answer: str) -> dict:
+    if not answer or not answer.strip():
+        return {"has_issues": False, "corrected_text": answer, "note": ""}
+
+    response = _generate_with_retry(
+        GRAMMAR_CHECK_PROMPT.format(answer=answer),
+    )
+    raw_text = (response or "").strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.strip("`")
+        if raw_text.startswith("json"):
+            raw_text = raw_text[4:].strip()
+
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        # If the grammar check itself fails, don't block the interview - just skip the correction
+        return {"has_issues": False, "corrected_text": answer, "note": ""}
 
 
 APTITUDE_QUESTION_PROMPT = """You are creating an aptitude test practice question for a college student preparing for
@@ -684,7 +791,8 @@ def generate_skill_prep_batch(skills: list, role: str) -> list:
     if not skills:
         return []
 
-    response = _generate_with_retry(
+    # Uses Gemini instead of Groq for more reliable skill-gap prep content
+    response = _generate_with_retry_gemini(
         SKILL_PREP_PROMPT.format(role=role or "the target role", skills_list=", ".join(skills)),
     )
     raw_text = (response or "").strip()

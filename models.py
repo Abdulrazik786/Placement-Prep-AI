@@ -120,6 +120,8 @@ class InterviewMessage(Base):
     sender = Column(String, nullable=False)          # "interviewer" or "candidate"
     question_type = Column(String, nullable=True)      # "hr", "technical", "resume", "project" - only set for interviewer messages
     content = Column(String, nullable=False)
+    correction_note = Column(String, nullable=True)    # brief note on what was fixed, only for candidate messages with issues
+    corrected_text = Column(String, nullable=True)      # the grammar/fluency-corrected version of a candidate's answer
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     session = relationship("InterviewSession", back_populates="messages")

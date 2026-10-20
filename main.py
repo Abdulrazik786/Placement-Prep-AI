@@ -33,6 +33,7 @@ from ai_service import (
     generate_suggested_answer,
     generate_aptitude_question,
     improve_resume_for_ats,
+    check_answer_grammar,
 )
 from resume_export import build_docx, build_pdf
 
@@ -259,6 +260,8 @@ class InterviewQuestionOut(BaseModel):
     question_type: str
     status: str
     interview_type: str = "mixed"
+    previous_answer_correction: Optional[str] = None
+    previous_answer_correction_note: Optional[str] = None
 
 
 class InterviewAnswerRequest(BaseModel):
@@ -421,6 +424,19 @@ class AptitudeAnswerResult(BaseModel):
     is_correct: bool
     correct_answer: str
     explanation: str
+
+
+class AptitudeAttemptOut(BaseModel):
+    id: int
+    question_text: str
+    topic: str
+    difficulty: str
+    options: List[str]
+    selected_answer: str
+    correct_answer: str
+    is_correct: bool
+    explanation: str
+    created_at: datetime
 
 
 class EligibilityResult(BaseModel):
@@ -1102,6 +1118,14 @@ def respond_to_interview(
     db.add(candidate_message)
     db.commit()
 
+    # Check grammar/fluency and save any correction alongside the message - shown to the
+    # student before the next question, so they see the fix in the moment, not just at the end.
+    grammar_result = check_answer_grammar(answer.answer)
+    if grammar_result.get("has_issues"):
+        candidate_message.corrected_text = grammar_result.get("corrected_text")
+        candidate_message.correction_note = grammar_result.get("note")
+        db.commit()
+
     # Student explicitly chose to end the interview (the "Done" button) - no more questions generated
     if answer.end_interview:
         session.status = "completed"
@@ -1154,11 +1178,13 @@ def respond_to_interview(
         question_type=result.get("question_type", "hr"),
         status=session.status,
         interview_type=session.interview_type,
+        previous_answer_correction=candidate_message.corrected_text,
+        previous_answer_correction_note=candidate_message.correction_note,
     )
 
 
 class SuggestedAnswerOut(BaseModel):
-    suggested_answer: str
+    key_points: List[str]
 
 
 @app.get("/interviews/{session_id}/suggested-answer", response_model=SuggestedAnswerOut)
@@ -1188,7 +1214,7 @@ def get_suggested_answer(
     job = db.query(models.JobPosting).filter(models.JobPosting.id == session.job_posting_id).first() if session.job_posting_id else None
 
     try:
-        suggestion = generate_suggested_answer(
+        key_points = generate_suggested_answer(
             skills=current_user.skills or [],
             projects=current_user.projects or [],
             career_interest=current_user.career_interest,
@@ -1199,7 +1225,7 @@ def get_suggested_answer(
     except ValueError as e:
         raise HTTPException(status_code=502, detail=f"AI suggestion failed: {str(e)}")
 
-    return SuggestedAnswerOut(suggested_answer=suggestion)
+    return SuggestedAnswerOut(key_points=key_points)
 
 
 @app.post("/interviews/{session_id}/end", response_model=InterviewSessionOut)
@@ -1869,6 +1895,40 @@ def answer_aptitude_question(
         correct_answer=question.correct_answer,
         explanation=question.explanation,
     )
+
+
+@app.get("/aptitude/attempts", response_model=List[AptitudeAttemptOut])
+def get_my_aptitude_attempts(
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    attempts = (
+        db.query(models.AptitudeAttempt)
+        .filter(models.AptitudeAttempt.user_id == current_user.id)
+        .order_by(models.AptitudeAttempt.created_at.desc())
+        .all()
+    )
+
+    results = []
+    for attempt in attempts:
+        question = db.query(models.AptitudeQuestion).filter(models.AptitudeQuestion.id == attempt.question_id).first()
+        if not question:
+            continue  # skip if the question was somehow deleted
+        results.append(
+            AptitudeAttemptOut(
+                id=attempt.id,
+                question_text=question.question_text,
+                topic=question.topic,
+                difficulty=question.difficulty,
+                options=question.options,
+                selected_answer=attempt.selected_answer,
+                correct_answer=question.correct_answer,
+                is_correct=bool(attempt.is_correct),
+                explanation=question.explanation,
+                created_at=attempt.created_at,
+            )
+        )
+    return results
 
 
 @app.get("/eligibility", response_model=List[EligibilityResult])
