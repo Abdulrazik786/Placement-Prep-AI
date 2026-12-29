@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -8,6 +8,7 @@ import {
   listJobs,
   createJob,
   getSkillGap,
+  deleteJob,
   JobPosting,
   SkillGap,
 } from "@/lib/api";
@@ -237,34 +238,46 @@ export default function JobsPage() {
 
   const [adding, setAdding] = useState(false);
 
-  useEffect(() => {
-    if (!getToken()) {
-      router.push("/login");
-      return;
-    }
+  const [deletingJobId, setDeletingJobId] = useState<number | null>(null);
 
-    async function loadJobs() {
-      try {
-        setLoading(true);
-        const data = await listJobs();
-        setJobs(data);
+  // Prevent older AI requests from overwriting the currently selected job.
+  const skillGapRequest = useRef(0);
 
-        if (data.length > 0) {
-          await handleSelectJob(data[0]);
-        }
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Failed to load jobs"
-        );
-      } finally {
-        setLoading(false);
+  
+useEffect(() => {
+  if (!getToken()) {
+    router.push("/login");
+    return;
+  }
+
+  async function loadJobs() {
+    try {
+      setLoading(true);
+      setError(null);
+
+      const data = await listJobs();
+      setJobs(data);
+
+      // Show the job list immediately.
+      // Start AI matching in the background.
+      if (data.length > 0) {
+        void handleSelectJob(data[0]);
       }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load jobs"
+      );
+    } finally {
+      setLoading(false);
     }
+  }
 
-    loadJobs();
-  }, [router]);
+  void loadJobs();
+}, [router]);
 
   async function handleSelectJob(job: JobPosting) {
+    const requestId = ++skillGapRequest.current;
+
     setSelectedJob(job);
     setSkillGap(null);
     setError(null);
@@ -272,18 +285,47 @@ export default function JobsPage() {
 
     try {
       const gap = await getSkillGap(job.id);
-      setSkillGap(gap);
+
+      // Ignore an older response if another job was selected.
+      if (skillGapRequest.current === requestId) {
+        setSkillGap(gap);
+
+        const updatedJob = {
+          ...job,
+          role: gap.role,
+          required_skills: [
+            ...new Set([
+              ...gap.matching_skills,
+              ...gap.missing_skills,
+            ]),
+          ],
+        };
+
+        setSelectedJob(updatedJob);
+
+        setJobs((prev) =>
+          prev.map((item) =>
+            item.id === job.id ? updatedJob : item
+          )
+        );
+      }
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to load skill gap"
-      );
+      if (skillGapRequest.current === requestId) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load skill gap"
+        );
+      }
     } finally {
-      setGapLoading(false);
+      if (skillGapRequest.current === requestId) {
+        setGapLoading(false);
+      }
     }
   }
 
+
+  
   async function handleAddJob(e: React.FormEvent) {
     e.preventDefault();
 
@@ -310,10 +352,10 @@ export default function JobsPage() {
       setNewTitle("");
       setNewCompany("");
       setNewDescription("");
-
       setShowAddForm(false);
 
-      await handleSelectJob(created);
+      // Select the new job immediately; AI analysis runs in the background.
+      void handleSelectJob(created);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to add job"
@@ -322,6 +364,51 @@ export default function JobsPage() {
       setAdding(false);
     }
   }
+
+  
+  async function handleDeleteJob(job: JobPosting) {
+    const confirmed = window.confirm(
+      `Are you sure you want to permanently delete "${job.title}" at ${job.company_name}?`
+    );
+
+    if (!confirmed) return;
+
+    setDeletingJobId(job.id);
+    setError(null);
+
+    try {
+      await deleteJob(job.id);
+
+      const remainingJobs = jobs.filter(
+        (item) => item.id !== job.id
+      );
+
+      setJobs(remainingJobs);
+
+      // If the deleted job was selected, select another available job.
+      if (selectedJob?.id === job.id) {
+        // Invalidate any previous AI matching request.
+        skillGapRequest.current += 1;
+
+        setSelectedJob(null);
+        setSkillGap(null);
+        setGapLoading(false);
+
+        if (remainingJobs.length > 0) {
+          void handleSelectJob(remainingJobs[0]);
+        }
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to delete job"
+      );
+    } finally {
+      setDeletingJobId(null);
+    }
+  }
+
 
   const filteredJobs = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -515,8 +602,8 @@ export default function JobsPage() {
                       className="rounded-xl bg-[#FFB703] px-5 py-3 text-sm font-bold text-[#14213D] transition hover:bg-[#FFC533] disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       {adding
-                        ? "Adding & analyzing..."
-                        : "Add job & analyze"}
+                        ? "Adding..."
+                        : "Add job"}
                     </button>
                   </div>
                 </form>
@@ -603,87 +690,95 @@ export default function JobsPage() {
                       const selected = selectedJob?.id === job.id;
 
                       return (
-                        <button
+                        <div
                           key={job.id}
-                          onClick={() => handleSelectJob(job)}
-                          className={`group w-full rounded-xl border p-4 text-left transition-all ${
+                          className={`flex items-stretch gap-2 rounded-xl border p-2 transition-all ${
                             selected
                               ? "border-[#14213D] bg-[#14213D] shadow-md"
-                              : "border-[#E5E7EB] bg-white hover:-translate-y-0.5 hover:border-[#B8C0CC] hover:shadow-sm"
+                              : "border-[#E5E7EB] bg-white hover:border-[#B8C0CC] hover:shadow-sm"
                           }`}
                         >
-                          <div className="flex items-start gap-3">
-                            <div
-                              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-bold ${
-                                selected
-                                  ? "bg-white/10 text-white"
-                                  : "bg-[#EEF1F5] text-[#14213D]"
-                              }`}
-                            >
-                              {job.company_name
-                                .charAt(0)
-                                .toUpperCase()}
-                            </div>
-
-                            <div className="min-w-0 flex-1">
-                              <p
-                                className={`truncate text-sm font-bold ${
+                          <button
+                            type="button"
+                            onClick={() => handleSelectJob(job)}
+                            className="group min-w-0 flex-1 rounded-lg p-2 text-left"
+                          >
+                            <div className="flex items-start gap-3">
+                              <div
+                                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-bold ${
                                   selected
-                                    ? "text-white"
-                                    : "text-[#14213D]"
+                                    ? "bg-white/10 text-white"
+                                    : "bg-[#EEF1F5] text-[#14213D]"
                                 }`}
                               >
-                                {job.title}
-                              </p>
-
-                              <p
-                                className={`mt-1 truncate text-xs ${
-                                  selected
-                                    ? "text-white/60"
-                                    : "text-[#6B7280]"
-                                }`}
-                              >
-                                {job.company_name}
-                              </p>
-
-                              <div className="mt-3 flex items-center gap-2">
-                                {job.role && (
-                                  <span
-                                    className={`max-w-[150px] truncate rounded-full px-2 py-1 text-[10px] font-medium ${
-                                      selected
-                                        ? "bg-white/10 text-white/70"
-                                        : "bg-[#F1F3F5] text-[#667085]"
-                                    }`}
-                                  >
-                                    {job.role}
-                                  </span>
-                                )}
-
-                                {job.required_skills.length > 0 && (
-                                  <span
-                                    className={`text-[10px] ${
-                                      selected
-                                        ? "text-white/50"
-                                        : "text-[#9CA3AF]"
-                                    }`}
-                                  >
-                                    {job.required_skills.length} skills
-                                  </span>
-                                )}
+                                {job.company_name.charAt(0).toUpperCase()}
                               </div>
-                            </div>
 
-                            <span
-                              className={`text-sm ${
-                                selected
-                                  ? "text-white/70"
-                                  : "text-[#B0B7C3] group-hover:text-[#14213D]"
-                              }`}
-                            >
-                              →
-                            </span>
-                          </div>
-                        </button>
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`truncate text-sm font-bold ${
+                                    selected ? "text-white" : "text-[#14213D]"
+                                  }`}
+                                >
+                                  {job.title}
+                                </p>
+
+                                <p
+                                  className={`mt-1 truncate text-xs ${
+                                    selected ? "text-white/60" : "text-[#6B7280]"
+                                  }`}
+                                >
+                                  {job.company_name}
+                                </p>
+
+                                <div className="mt-3 flex items-center gap-2">
+                                  {job.role && (
+                                    <span
+                                      className={`max-w-[150px] truncate rounded-full px-2 py-1 text-[10px] font-medium ${
+                                        selected
+                                          ? "bg-white/10 text-white/70"
+                                          : "bg-[#F1F3F5] text-[#667085]"
+                                      }`}
+                                    >
+                                      {job.role}
+                                    </span>
+                                  )}
+
+                                  {job.required_skills.length > 0 && (
+                                    <span
+                                      className={`text-[10px] ${
+                                        selected ? "text-white/50" : "text-[#9CA3AF]"
+                                      }`}
+                                    >
+                                      {job.required_skills.length} skills
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <span
+                                className={`text-sm ${
+                                  selected
+                                    ? "text-white/70"
+                                    : "text-[#B0B7C3] group-hover:text-[#14213D]"
+                                }`}
+                              >
+                                →
+                              </span>
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            title="Delete job"
+                            aria-label={`Delete ${job.title}`}
+                            disabled={deletingJobId === job.id}
+                            onClick={() => void handleDeleteJob(job)}
+                            className="shrink-0 self-center rounded-lg px-3 py-2 text-xs font-semibold text-red-500 transition hover:bg-red-50 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {deletingJobId === job.id ? "Deleting..." : "Delete"}
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -800,9 +895,18 @@ export default function JobsPage() {
                       </div>
                     ) : skillGap ? (
                       <>
-                        <MatchOverview skillGap={skillGap} />
+                        {!skillGap.requirements_available ? (
+                          <div className="rounded-2xl border border-[#E5E7EB] bg-white p-8 text-center shadow-sm">
+                            <h3 className="text-lg font-bold text-[#14213D]">No required skills listed</h3>
+                            <p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-[#6B7280]">
+                              This job description does not include skills we can compare yet. Add a clearer description with its required skills to see your match and preparation gaps.
+                            </p>
+                          </div>
+                        ) : (
+                          <>
+                            <MatchOverview skillGap={skillGap} />
 
-                        <div className="grid gap-5 xl:grid-cols-2">
+                            <div className="grid gap-5 xl:grid-cols-2">
                           <div className="rounded-2xl border border-[#E5E7EB] bg-white p-6 shadow-sm">
                             <div className="mb-5 flex items-center justify-between">
                               <div>
@@ -962,6 +1066,8 @@ export default function JobsPage() {
                               )}
                             </div>
                           </div>
+                        )}
+                          </>
                         )}
                       </>
                     ) : null}

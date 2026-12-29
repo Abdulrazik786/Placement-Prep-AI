@@ -4,6 +4,8 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { login, signup, saveToken } from "@/lib/api";
 
+const passwordRule = /^(?=.{12,})(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).*$/;
+
 export default function LoginPage() {
   const router = useRouter();
 
@@ -20,6 +22,10 @@ export default function LoginPage() {
     e.preventDefault();
 
     setError(null);
+    if (mode === "signup" && (!passwordRule.test(password) || new TextEncoder().encode(password).length > 72)) {
+      setError("Use at least 12 characters with uppercase and lowercase letters, a number, and a symbol. Keep it within 72 UTF-8 bytes.");
+      return;
+    }
     setLoading(true);
 
     try {
@@ -277,7 +283,20 @@ export default function LoginPage() {
                     {showPassword ? "Hide" : "Show"}
                   </button>
                 </div>
+                {mode === "signup" && (
+                  <p className="mt-2 text-xs leading-5 text-[#6B7280]">
+                    Use 12 or more characters with uppercase and lowercase letters, a number, and a symbol.
+                  </p>
+                )}
               </div>
+
+              {mode === "login" && (
+                <div className="-mt-2 mb-5 text-right">
+                  <a href="/forgot-password" className="text-xs font-semibold text-[#14213D] hover:underline">
+                    Forgot password?
+                  </a>
+                </div>
+              )}
 
               {error && (
                 <div
