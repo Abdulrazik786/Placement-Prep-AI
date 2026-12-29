@@ -12,3 +12,4 @@ google-genai
 httpx
 python-docx
 reportlab
+psycopg[binary]
