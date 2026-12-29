@@ -1,6 +1,6 @@
 // Central place for talking to the FastAPI backend.
 // Change this if your backend runs on a different port.
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
 
 export interface DashboardData {
   skills_count: number;
@@ -108,6 +108,24 @@ export async function signup(email: string, password: string, name: string): Pro
   return handleResponse(res);
 }
 
+export async function requestPasswordReset(email: string): Promise<{ message: string }> {
+  const res = await fetch(`${API_URL}/password/forgot`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  return handleResponse(res);
+}
+
+export async function resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
+  const res = await fetch(`${API_URL}/password/reset`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+  return handleResponse(res);
+}
+
 export async function getMe(): Promise<UserProfile> {
   const res = await fetch(`${API_URL}/me`, {
     headers: { Authorization: `Bearer ${getToken()}` },
@@ -173,6 +191,7 @@ export interface SkillGap {
   matching_skills: string[];
   missing_skills: string[];
   prep_topics: SkillPrepTopic[];
+  requirements_available: boolean;
 }
 
 export interface GeneratedResume {
@@ -557,5 +576,18 @@ export async function getSkillGap(jobId: number): Promise<SkillGap> {
   const res = await fetch(`${API_URL}/jobs/${jobId}/skill-gap`, {
     headers: { Authorization: `Bearer ${getToken()}` },
   });
+  return handleResponse(res);
+}
+
+export async function deleteJob(
+  jobId: number
+): Promise<{ message: string; job_id: number }> {
+  const res = await fetch(`${API_URL}/jobs/${jobId}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+    },
+  });
+
   return handleResponse(res);
 }
